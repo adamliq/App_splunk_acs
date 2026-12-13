@@ -91,7 +91,7 @@ Confirmed by the live run:
 ```bash
 scripts/package.sh                                   # -> dist/acs_allowlist-<version>.spl
 acs login                                            # or set STACK_TOKEN etc.
-acs apps install private --acs-legal-ack Y --app-package release/acs_allowlist-1.0.2.spl
+acs apps install private --acs-legal-ack Y --app-package release/acs_allowlist-1.0.3.spl
 ```
 
 You can also upload it through Apps → Manage Apps → Upload App, which runs
@@ -117,7 +117,7 @@ in `server.conf`.
 ```bash
 python3 -m unittest discover -s tests -v   # 28 unit/protocol tests (fake splunkd + fake ACS)
 scripts/package.sh                         # -> dist/acs_allowlist-<version>.spl
-splunk-appinspect inspect dist/acs_allowlist-1.0.2.spl --mode precert \
+splunk-appinspect inspect dist/acs_allowlist-1.0.3.spl --mode precert \
     --included-tags cloud --included-tags private_victoria \
     --included-tags migration_victoria --included-tags splunk_appinspect \
     --included-tags packaging_standards
@@ -127,7 +127,7 @@ There are three test layers:
 
 | Layer | What it covers |
 |---|---|
-| `tests/test_acs.py` (28 tests) | Core logic, input validation, configuration handling, proxy tunnel. Also runs the real `acstest.py` / `acsallowlist.py` over Splunk's chunked protocol against fake splunkd and ACS servers. |
+| `tests/test_acs.py` (28 tests) | Core logic, input validation, configuration handling, proxy routing and credential masking. Also runs the real `acstest.py` / `acsallowlist.py` over Splunk's chunked protocol against fake splunkd and ACS servers. |
 | `tests/live/run_live_tests.py` (52 checks) | Against a real Splunk Enterprise with the `.spl` installed. Covers every feature and IP version; per-user context (a permitted user, a user without the ACS capability, a user without `edit_tokens_own`, a username containing `@`); token auth disabled; stack resolution; malicious stack/feature input; bad config values; ACS unreachable; real `admin.splunk.com`; 24 concurrent runs; zero leftover tokens; no Python errors in `_internal`. See `tests/live/README.md`. |
 | `tests/live/ui_check.js` | Both dashboards in a real browser: they load, run and render results, with no console errors from the app. |
 
@@ -137,7 +137,7 @@ verifying ACS TLS).
 
 ### AppInspect (Splunk Cloud compliance)
 
-Version 1.0.2, AppInspect 4.4.1 in `precert` mode with the `cloud`,
+Version 1.0.3, AppInspect 4.4.1 in `precert` mode with the `cloud`,
 `private_victoria`, `migration_victoria`, `splunk_appinspect` and
 `packaging_standards` tags: **0 failures, 0 errors, 99 passed, 3 warnings**.
 The warnings come from Splunk's own SDK and are informational:
@@ -152,6 +152,23 @@ The warnings come from Splunk's own SDK and are informational:
 
 Splunk Cloud vets private apps with this same AppInspect engine when they're
 uploaded or installed through ACS.
+
+### Antivirus / heuristic scanning (e.g. Microsoft Defender)
+
+Microsoft Defender can't run in the Linux build environment, so 1.0.3 was
+checked with the closest available equivalents:
+
+| Scan | Result |
+|---|---|
+| YARA: 29,077 rules from [Neo23x0 signature-base](https://github.com/Neo23x0/signature-base) and [Yara-Rules](https://github.com/Yara-Rules/rules) (`scripts/yara_scan.py`) | No malware or hack-tool rule matches. The only hits are generic tagging rules (file contains a URL, domain, IP or base64 text) and the retired `deprecated/Android_Metasploit.yar`, which matches any file containing the word `eval` (Splunk's `\| eval` command). |
+| Heuristic audit (`scripts/heuristic_audit.py`) | No embedded binaries, symlinks, hidden files, setuid bits, high-entropy blobs, shell/PowerShell strings or persistence. The app's own code has no `exec`/`eval`, base64, raw socket I/O, process spawning or dynamic imports. Its only network code is `urllib` HTTPS to ACS with an `Authorization: Bearer` header. |
+| Vendored Splunk SDK | `subprocess.Popen` in `splunklib/searchcommands/external_search_command.py`, which ships in many Splunkbase apps. This app never calls it. |
+
+ClamAV couldn't download its signatures from the build environment, so it
+wasn't run. For a definitive Defender verdict, scan the `.spl` on a Windows
+machine (`MpCmdRun.exe -Scan -ScanType 3 -File <path>`). If it's flagged,
+submit it as a false positive to the
+[Microsoft Defender Security Intelligence portal](https://www.microsoft.com/en-us/wdsi/filesubmission).
 
 ## Caveats
 

@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.0.3
+Antivirus heuristic hardening (Microsoft Defender-style static heuristics).
+* The TLS check no longer hand-builds a proxy `CONNECT` tunnel with raw socket
+  `sendall`/`recv` and a base64 `Proxy-Authorization` header. It now makes an
+  unauthenticated HTTPS `GET` of the ACS base URL with the standard library
+  (`urllib`): same proxy handling, same certificate verification, same route
+  as the real ACS calls.
+* Removed the base64 JWT decoding fallback (splunkd always returns the token
+  `id`). The app's own code now has no base64, raw socket I/O, process
+  spawning, `exec`/`eval` or dynamic imports.
+* The proxy shown in test output now masks credentials (`http://***@host:port`).
+  Before, a proxy URL containing a password was displayed in full.
+* Removed `certifi/tests` from the vendored libraries.
+* Scans: 29,077 YARA rules (Neo23x0 signature-base, Yara-Rules), no malware
+  rule matches; heuristic audit clean; AppInspect 0 failures.
+
 ## 1.0.2
 AppInspect (Splunk Cloud compliance) pass.
 * Removed the unused `splunklib.modularinput` package from the vendored SDK.

@@ -16,7 +16,6 @@ splunkd access goes through a small adapter object exposing
 ``request(method, path, params) -> (status, body_text)``.
 """
 
-import base64
 import configparser
 import json
 import os
@@ -168,15 +167,6 @@ def _first_entry_content(body):
         return {}
 
 
-def _jwt_claim(token, claim):
-    try:
-        payload = token.split(".")[1]
-        payload += "=" * (-len(payload) % 4)
-        return json.loads(base64.urlsafe_b64decode(payload.encode()).decode()).get(claim)
-    except Exception:  # noqa: BLE001 - best effort only
-        return None
-
-
 def short_id(token_id):
     token_id = str(token_id or "")
     return token_id if len(token_id) <= 12 else token_id[:12] + "..."
@@ -196,38 +186,37 @@ def ssl_context():
 
 
 def https_proxy_for(host):
-    """The HTTPS proxy urllib would use for host (from *_proxy env vars), or None."""
+    """The HTTPS proxy urllib will use for host (from *_proxy env vars), credentials
+    masked, for display only. urllib itself does the proxying."""
     try:
         if urlrequest.proxy_bypass(host):
             return None
     except Exception:  # noqa: BLE001
         pass
-    return urlrequest.getproxies().get("https")
-
-
-def open_tunnel(host, port, proxy, timeout):
-    """TCP socket to host:port, through an HTTP CONNECT proxy when one is configured,
-    so the TLS check takes the same route as the real ACS requests."""
+    proxy = urlrequest.getproxies().get("https")
     if not proxy:
-        return socket.create_connection((host, port), timeout=timeout)
+        return None
     p = urlparse.urlparse(proxy if "://" in proxy else "http://" + proxy)
-    sock = socket.create_connection((p.hostname, p.port or 80), timeout=timeout)
-    request = "CONNECT %s:%d HTTP/1.1\r\nHost: %s:%d\r\n" % (host, port, host, port)
-    if p.username:
-        cred = "%s:%s" % (urlparse.unquote(p.username), urlparse.unquote(p.password or ""))
-        request += "Proxy-Authorization: Basic %s\r\n" % base64.b64encode(cred.encode()).decode()
-    sock.sendall((request + "\r\n").encode())
-    reply = b""
-    while b"\r\n\r\n" not in reply:
-        chunk = sock.recv(4096)
-        if not chunk:
-            break
-        reply += chunk
-    status_line = reply.split(b"\r\n", 1)[0].decode("latin-1")
-    if " 200" not in status_line:
-        sock.close()
-        raise OSError("proxy CONNECT refused: %s" % status_line)
-    return sock
+    return "%s://%s%s" % (p.scheme, "***@" if p.username else "", p.hostname + (":%d" % p.port if p.port else ""))
+
+
+def probe_https(base_url, timeout):
+    """Unauthenticated GET of the ACS base URL with the same urllib/TLS/proxy stack as
+    the real calls. Any HTTP status proves DNS, the route, and certificate validation.
+    Returns the status; raises ssl.SSLError or OSError on failure."""
+    req = urlrequest.Request(base_url.rstrip("/") + "/", headers={"User-Agent": APP_NAME}, method="GET")
+    kwargs = {"timeout": timeout}
+    if base_url.startswith("https://"):
+        kwargs["context"] = ssl_context()
+    try:
+        with urlrequest.urlopen(req, **kwargs) as resp:
+            return resp.getcode()
+    except urlerror.HTTPError as err:
+        return err.code
+    except urlerror.URLError as err:
+        if isinstance(err.reason, ssl.SSLError):
+            raise err.reason
+        raise OSError(str(err.reason))
 
 
 # --------------------------------------------------------------------------- #
@@ -320,7 +309,7 @@ class EphemeralToken(object):
         self.token = content.get("token")
         if not self.token:
             raise SplunkdError(status, "token endpoint returned no token")
-        self.token_id = content.get("id") or _jwt_claim(self.token, "jti")
+        self.token_id = content.get("id")
         return self.token
 
     def delete(self):
@@ -524,7 +513,7 @@ def run_connectivity_test(
         add("dns", FAIL, "%s: %s" % (acs_host, err), started,
             "The search head cannot resolve the ACS host.")
 
-    # 4. TCP + TLS ------------------------------------------------------------
+    # 4. HTTPS route + certificate -------------------------------------------
     started = time.time()
     if not dns_ok:
         add("tls", SKIP, "DNS failed" if config_ok else "invalid configuration", started)
@@ -532,24 +521,16 @@ def run_connectivity_test(
         proxy = https_proxy_for(acs_host) if parsed.scheme == "https" else None
         via = " via proxy %s" % proxy if proxy else ""
         try:
-            sock = open_tunnel(acs_host, acs_port, proxy, timeout)
-            try:
-                if parsed.scheme == "https":
-                    tls = ssl_context().wrap_socket(sock, server_hostname=acs_host)
-                    cert = tls.getpeercert() or {}
-                    subject = dict(x[0] for x in cert.get("subject", ()))
-                    add("tls", PASS, "%s:%s %s CN=%s%s" % (acs_host, acs_port, tls.version(),
-                                                           subject.get("commonName", "?"), via), started)
-                    tls.close()
-                else:
-                    add("tls", WARN, "%s:%s TCP ok (plain HTTP, test mode)" % (acs_host, acs_port), started)
-            finally:
-                sock.close()
+            status = probe_https(base_url, timeout)
+            if parsed.scheme == "https":
+                add("tls", PASS, "GET %s/ -> HTTP %s, certificate verified%s" % (base_url, status, via), started)
+            else:
+                add("tls", WARN, "GET %s/ -> HTTP %s (plain HTTP, test mode)" % (base_url, status), started)
         except ssl.SSLError as err:
-            add("tls", FAIL, "TLS handshake failed%s: %s" % (via, err), started,
+            add("tls", FAIL, "TLS verification failed%s: %s" % (via, err), started,
                 "A proxy or TLS inspection may be intercepting outbound HTTPS.")
         except (socket.timeout, OSError) as err:
-            add("tls", FAIL, "connect %s:%s%s failed: %s" % (acs_host, acs_port, via, err), started,
+            add("tls", FAIL, "HTTPS to %s%s failed: %s" % (acs_host, via, err), started,
                 "Outbound 443 from the search head to ACS is blocked.")
 
     # 5. Ephemeral token ------------------------------------------------------

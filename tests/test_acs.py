@@ -97,8 +97,18 @@ class TestHelpers(unittest.TestCase):
         self.assertEqual(acs_core.feature_list(s, "all")[0], "acs")
 
 
-class TestProxyTunnel(unittest.TestCase):
-    def test_connect_through_proxy(self):
+class TestHttpsProbe(unittest.TestCase):
+    def setUp(self):
+        self._env = {k: os.environ.get(k) for k in ("https_proxy", "HTTPS_PROXY", "no_proxy", "NO_PROXY")}
+
+    def tearDown(self):
+        for k, v in self._env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+    def _fake_proxy(self, reply):
         import socket
         import threading
 
@@ -110,37 +120,31 @@ class TestProxyTunnel(unittest.TestCase):
         def serve():
             conn, _ = srv.accept()
             seen["req"] = conn.recv(4096).decode()
-            conn.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-            conn.close()
-
-        t = threading.Thread(target=serve, daemon=True)
-        t.start()
-        proxy = "http://u:p%%40ss@127.0.0.1:%d" % srv.getsockname()[1]
-        sock = acs_core.open_tunnel("admin.splunk.com", 443, proxy, 5)
-        sock.close()
-        t.join(5)
-        srv.close()
-        self.assertTrue(seen["req"].startswith("CONNECT admin.splunk.com:443 HTTP/1.1"))
-        self.assertIn("Proxy-Authorization: Basic dTpwQHNz", seen["req"])  # u:p@ss
-
-    def test_connect_refused(self):
-        import socket
-        import threading
-
-        srv = socket.socket()
-        srv.bind(("127.0.0.1", 0))
-        srv.listen(1)
-
-        def serve():
-            conn, _ = srv.accept()
-            conn.recv(4096)
-            conn.sendall(b"HTTP/1.1 403 Forbidden\r\n\r\n")
+            conn.sendall(reply)
             conn.close()
 
         threading.Thread(target=serve, daemon=True).start()
+        return srv, seen
+
+    def test_https_probe_goes_through_proxy_env(self):
+        srv, seen = self._fake_proxy(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+        os.environ["https_proxy"] = os.environ["HTTPS_PROXY"] = "http://u:s3cret@127.0.0.1:%d" % srv.getsockname()[1]
+        os.environ["no_proxy"] = os.environ["NO_PROXY"] = ""
         with self.assertRaises(OSError):
-            acs_core.open_tunnel("admin.splunk.com", 443, "127.0.0.1:%d" % srv.getsockname()[1], 5)
+            acs_core.probe_https("https://admin.splunk.com", 5)
         srv.close()
+        self.assertTrue(seen["req"].startswith("CONNECT admin.splunk.com:443"))
+        shown = acs_core.https_proxy_for("admin.splunk.com")
+        self.assertNotIn("s3cret", shown)
+        self.assertIn("***@127.0.0.1", shown)
+
+    def test_probe_returns_http_status(self):
+        state, splunkd_srv, acs_srv = fakes.start()
+        try:
+            self.assertEqual(acs_core.probe_https(acs_srv.url, 5), 404)
+        finally:
+            splunkd_srv.close()
+            acs_srv.close()
 
 
 class TestConnectivity(Base):
@@ -163,8 +167,11 @@ class TestConnectivity(Base):
         self.assertEqual(self.state.deleted, ["tok1"])
         self.assertEqual(self.state.tokens, {})
         # ACS only ever saw the ephemeral JWT, never the session key
-        acs_auth = [c[3] for c in self.state.calls if c[0] == "acs"]
-        self.assertTrue(acs_auth and all(a.startswith("Bearer ey") for a in acs_auth))
+        acs_calls = [c for c in self.state.calls if c[0] == "acs"]
+        probe = [c for c in acs_calls if c[2] == "/"]
+        api = [c for c in acs_calls if c[2] != "/"]
+        self.assertEqual([c[3] for c in probe], [""])  # reachability probe sends no credentials
+        self.assertTrue(api and all(c[3].startswith("Bearer ey") for c in api))
 
     def test_explicit_stack_wrong(self):
         rows = self.run_test(stack_arg="otherstack")
@@ -234,7 +241,9 @@ class TestValidationAndConfig(Base):
             steps = self.by_step(self.run_test(stack_arg=bad))
             self.assertEqual(steps["stack"]["status"], "FAIL", bad)
             self.assertEqual(steps["token_create"]["status"], "SKIP", bad)
-            self.assertFalse([c for c in self.state.calls if c[0] == "acs"], bad)
+            # Only the unauthenticated reachability probe (GET /) may reach ACS.
+            acs_calls = [c for c in self.state.calls if c[0] == "acs"]
+            self.assertTrue(all(c[2] == "/" and c[3] == "" for c in acs_calls), (bad, acs_calls))
             self.assertFalse([c for c in self.state.calls if c[1] == "POST"], bad)
 
     def test_invalid_stack_in_conf(self):
