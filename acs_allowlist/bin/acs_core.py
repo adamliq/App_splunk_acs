@@ -121,6 +121,11 @@ def _jwt_claim(token, claim):
         return None
 
 
+def short_id(token_id):
+    token_id = str(token_id or "")
+    return token_id if len(token_id) <= 12 else token_id[:12] + "..."
+
+
 def _ms(started):
     return int(round((time.time() - started) * 1000))
 
@@ -132,6 +137,41 @@ def ssl_context():
         return ssl.create_default_context(cafile=certifi.where())
     except ImportError:
         return ssl.create_default_context()
+
+
+def https_proxy_for(host):
+    """The HTTPS proxy urllib would use for host (from *_proxy env vars), or None."""
+    try:
+        if urlrequest.proxy_bypass(host):
+            return None
+    except Exception:  # noqa: BLE001
+        pass
+    return urlrequest.getproxies().get("https")
+
+
+def open_tunnel(host, port, proxy, timeout):
+    """TCP socket to host:port, through an HTTP CONNECT proxy when one is configured,
+    so the TLS check takes the same route as the real ACS requests."""
+    if not proxy:
+        return socket.create_connection((host, port), timeout=timeout)
+    p = urlparse.urlparse(proxy if "://" in proxy else "http://" + proxy)
+    sock = socket.create_connection((p.hostname, p.port or 80), timeout=timeout)
+    request = "CONNECT %s:%d HTTP/1.1\r\nHost: %s:%d\r\n" % (host, port, host, port)
+    if p.username:
+        cred = "%s:%s" % (urlparse.unquote(p.username), urlparse.unquote(p.password or ""))
+        request += "Proxy-Authorization: Basic %s\r\n" % base64.b64encode(cred.encode()).decode()
+    sock.sendall((request + "\r\n").encode())
+    reply = b""
+    while b"\r\n\r\n" not in reply:
+        chunk = sock.recv(4096)
+        if not chunk:
+            break
+        reply += chunk
+    status_line = reply.split(b"\r\n", 1)[0].decode("latin-1")
+    if " 200" not in status_line:
+        sock.close()
+        raise OSError("proxy CONNECT refused: %s" % status_line)
+    return sock
 
 
 # --------------------------------------------------------------------------- #
@@ -229,7 +269,7 @@ class EphemeralToken(object):
             {"id": self.token_id, "output_mode": "json"},
         )
         if status in (200, 204):
-            return True, "deleted token id %s" % self.token_id
+            return True, "deleted token id %s" % short_id(self.token_id)
         return False, "HTTP %s: %s (token expires after %s)" % (status, error_text(body), self.ttl)
 
     def __enter__(self):
@@ -297,7 +337,7 @@ class AcsClient(object):
 
 def explain_acs_status(status, body):
     """Map an ACS HTTP status to (result, hint)."""
-    msg = error_text(body)
+    msg = error_text(body).rstrip(" .")
     if status == 200:
         return PASS, ""
     if status == 401:
@@ -403,25 +443,27 @@ def run_connectivity_test(
     if not dns_ok:
         add("tls", SKIP, "DNS failed", started)
     else:
+        proxy = https_proxy_for(acs_host) if parsed.scheme == "https" else None
+        via = " via proxy %s" % proxy if proxy else ""
         try:
-            sock = socket.create_connection((acs_host, acs_port), timeout=timeout)
+            sock = open_tunnel(acs_host, acs_port, proxy, timeout)
             try:
                 if parsed.scheme == "https":
                     tls = ssl_context().wrap_socket(sock, server_hostname=acs_host)
                     cert = tls.getpeercert() or {}
                     subject = dict(x[0] for x in cert.get("subject", ()))
-                    add("tls", PASS, "%s:%s %s CN=%s" % (acs_host, acs_port, tls.version(),
-                                                         subject.get("commonName", "?")), started)
+                    add("tls", PASS, "%s:%s %s CN=%s%s" % (acs_host, acs_port, tls.version(),
+                                                           subject.get("commonName", "?"), via), started)
                     tls.close()
                 else:
                     add("tls", WARN, "%s:%s TCP ok (plain HTTP, test mode)" % (acs_host, acs_port), started)
             finally:
                 sock.close()
         except ssl.SSLError as err:
-            add("tls", FAIL, "TLS handshake failed: %s" % err, started,
+            add("tls", FAIL, "TLS handshake failed%s: %s" % (via, err), started,
                 "A proxy or TLS inspection may be intercepting outbound HTTPS.")
         except (socket.timeout, OSError) as err:
-            add("tls", FAIL, "connect %s:%s failed: %s" % (acs_host, acs_port, err), started,
+            add("tls", FAIL, "connect %s:%s%s failed: %s" % (acs_host, acs_port, via, err), started,
                 "Outbound 443 from the search head to ACS is blocked.")
 
     # 5. Ephemeral token ------------------------------------------------------
@@ -432,7 +474,7 @@ def run_connectivity_test(
         token.create()
         token_ok = True
         add("token_create", PASS, "created JWT for %s, id=%s, expires %s" % (
-            username, token.token_id, token.ttl), started)
+            username, short_id(token.token_id), token.ttl), started)
     except SplunkdError as err:
         hint = "Is token authentication enabled (Settings > Tokens)? Does your role have edit_tokens_own?"
         add("token_create", FAIL, str(err), started, hint)
@@ -530,6 +572,11 @@ def fetch_allowlists(splunkd, username, settings, stack_arg=None, features="all"
                     continue
                 if status != 200:
                     result, hint = explain_acs_status(status, body)
+                    if status == 401 or (status == 404 and "stack" in error_text(body).lower()):
+                        # Stack- or token-level problem: every other call would fail the same way.
+                        yield dict(base, feature="*", ip_version="*", subnet="", status=result,
+                                   message=hint + " (stopped; applies to all features)")
+                        return
                     yield dict(base, subnet="", status=result, message=hint)
                     continue
                 subnets = subnets_of(body)

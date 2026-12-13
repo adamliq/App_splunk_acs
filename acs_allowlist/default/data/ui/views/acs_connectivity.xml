@@ -30,9 +30,9 @@
       <table>
         <search>
           <query>| rest splunk_server=local /services/authentication/current-context
-| eval acs_list_ip_allow_list=if(isnotnull(mvfind(capabilities,"^acs_list_ip_allow_list$")),"yes","NO"),
-       edit_ip_allow_list=if(isnotnull(mvfind(capabilities,"^edit_ip_allow_list$")),"yes","no"),
-       edit_tokens_own=if(isnotnull(mvfind(capabilities,"^edit_tokens_own$")),"yes","NO"),
+| eval acs_list_ip_allow_list=if(isnotnull(mvfind(capabilities,"^acs_list_ip_allow_list$$")),"yes","NO"),
+       edit_ip_allow_list=if(isnotnull(mvfind(capabilities,"^edit_ip_allow_list$$")),"yes","no"),
+       edit_tokens_own=if(isnotnull(mvfind(capabilities,"^edit_tokens_own$$")),"yes","NO"),
        roles=mvjoin(roles,", ")
 | table username roles acs_list_ip_allow_list edit_ip_allow_list edit_tokens_own</query>
           <earliest>-1m</earliest>

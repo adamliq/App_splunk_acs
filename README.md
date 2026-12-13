@@ -29,6 +29,29 @@ Dashboard / search ──► | acstest  or  | acsallowlist      (custom search c
 The raw session key is never sent to ACS, unless you opt in to the
 `try_session_key=true` diagnostic.
 
+## Screenshots
+
+Taken on Splunk Enterprise 10.0.0 with this app installed. Scenarios 1 to 3
+use the mock ACS (`tests/mock_acs_server.py`), because a local Splunk can't
+authenticate to a real Splunk Cloud stack. Scenario 4 calls the real
+`admin.splunk.com`.
+
+| | |
+|---|---|
+| **1. alice (has `acs_list_ip_allow_list`)**: every step passes | ![](docs/screenshots/1_connectivity_alice.png) |
+| **2. bob (no ACS capability)**: same app, his own token, ACS returns 403 | ![](docs/screenshots/2_connectivity_bob.png) |
+| **3. IP Allow Lists dashboard** (alice) | ![](docs/screenshots/3_allowlists_alice.png) |
+| **4. Real `admin.splunk.com`**: DNS, TLS and token pass; the made-up stack `mystack` gets a real ACS `404 stack not found`; the raw session key isn't accepted | ![](docs/screenshots/4_connectivity_real_acs.png) |
+
+Confirmed by the live run:
+* `POST /services/authorization/tokens` returns the token `id`, and the JWT's
+  `sub` is the calling user, which is how alice and bob get different results.
+* Every token is deleted afterwards.
+* Real ACS error bodies parse correctly (`404 stack not found`).
+* ACS needs the JWT. A raw session key isn't enough.
+* The TLS check honours `HTTPS_PROXY` (CONNECT tunnel), so it takes the same
+  route as the real requests.
+
 ## What's in the app
 
 | Item | Purpose |
@@ -92,7 +115,7 @@ in `server.conf`.
 ## Development
 
 ```bash
-python3 -m unittest discover -s tests -v   # 18 tests: core logic and the real commands over the chunked protocol
+python3 -m unittest discover -s tests -v   # 21 tests: core logic and the real commands over the chunked protocol
 scripts/package.sh                         # build tarball
 splunk-appinspect inspect dist/acs_allowlist-1.0.0.tgz --mode precert \
     --included-tags cloud --included-tags private_victoria
@@ -116,5 +139,6 @@ warnings are informational and come from the vendored SDK.
   `search-api`, which defaults to closed).
 * Auto-detecting the stack parses `*.<stack>.splunkcloud.com` from
   `server/info`. On premium search heads (ES/ITSI) set `stack` explicitly.
-* Not yet tested against a live stack. The status JSON returned by ACS and
-  the exact 403 wording may differ, which only affects the hint text.
+* Not yet run against a *real* Splunk Cloud stack with valid credentials.
+  The success JSON from `/status` and the exact 403 wording may differ, which
+  only affects the detail and hint text.

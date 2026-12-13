@@ -12,6 +12,7 @@ It accepts any Bearer JWT (it cannot validate splunkd-issued tokens) and serves
 sample allow lists. For local development and demos only.
 """
 import argparse
+import base64
 import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -27,7 +28,16 @@ SAMPLE = {
 }
 
 
-def make_handler(stack):
+def jwt_subject(auth):
+    try:
+        payload = auth.split(" ", 1)[1].split(".")[1]
+        payload += "=" * (-len(payload) % 4)
+        return json.loads(base64.urlsafe_b64decode(payload)).get("sub")
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def make_handler(stack, deny_users=()):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt, *args):
             print("mock-acs: " + fmt % args)
@@ -49,7 +59,11 @@ def make_handler(stack):
             if parts[0] != stack:
                 return self.send(401, {"code": "401-unauthorized",
                                        "message": "token is not valid for stack %s" % parts[0]})
+            user = jwt_subject(self.headers["Authorization"])
             rest = parts[3:]
+            if user in deny_users and rest != ["status"]:
+                return self.send(403, {"code": "403-forbidden",
+                                       "message": "user %s does not have the required capability" % user})
             if rest == ["status"]:
                 return self.send(200, {"infrastructure": {"stackType": "victoria", "status": "Ready"},
                                        "messages": {"restarts": []}})
@@ -65,8 +79,10 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--stack", default="mystack")
+    ap.add_argument("--deny-user", action="append", default=[],
+                    help="simulate ACS refusing this user's capability (JWT sub)")
     args = ap.parse_args()
-    ThreadingHTTPServer(("127.0.0.1", args.port), make_handler(args.stack)).serve_forever()
+    ThreadingHTTPServer(("127.0.0.1", args.port), make_handler(args.stack, set(args.deny_user))).serve_forever()
 
 
 if __name__ == "__main__":

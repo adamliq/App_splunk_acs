@@ -95,6 +95,52 @@ class TestHelpers(unittest.TestCase):
         self.assertEqual(acs_core.feature_list(s, "all")[0], "acs")
 
 
+class TestProxyTunnel(unittest.TestCase):
+    def test_connect_through_proxy(self):
+        import socket
+        import threading
+
+        seen = {}
+        srv = socket.socket()
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+
+        def serve():
+            conn, _ = srv.accept()
+            seen["req"] = conn.recv(4096).decode()
+            conn.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            conn.close()
+
+        t = threading.Thread(target=serve, daemon=True)
+        t.start()
+        proxy = "http://u:p%%40ss@127.0.0.1:%d" % srv.getsockname()[1]
+        sock = acs_core.open_tunnel("admin.splunk.com", 443, proxy, 5)
+        sock.close()
+        t.join(5)
+        srv.close()
+        self.assertTrue(seen["req"].startswith("CONNECT admin.splunk.com:443 HTTP/1.1"))
+        self.assertIn("Proxy-Authorization: Basic dTpwQHNz", seen["req"])  # u:p@ss
+
+    def test_connect_refused(self):
+        import socket
+        import threading
+
+        srv = socket.socket()
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+
+        def serve():
+            conn, _ = srv.accept()
+            conn.recv(4096)
+            conn.sendall(b"HTTP/1.1 403 Forbidden\r\n\r\n")
+            conn.close()
+
+        threading.Thread(target=serve, daemon=True).start()
+        with self.assertRaises(OSError):
+            acs_core.open_tunnel("admin.splunk.com", 443, "127.0.0.1:%d" % srv.getsockname()[1], 5)
+        srv.close()
+
+
 class TestConnectivity(Base):
     def run_test(self, **kw):
         return acs_core.run_connectivity_test(self.splunkd, "alice", self.settings, **kw)
@@ -177,6 +223,12 @@ class TestAllowlists(Base):
         self.assertFalse(any(r["feature"] == "acs" and r["ip_version"] == "IPv6" for r in rows))
         empty = [r for r in rows if r["status"] == "INFO"]
         self.assertTrue(empty)
+        self.assertEqual(self.state.tokens, {})
+
+    def test_wrong_stack_stops_after_one_row(self):
+        rows = list(acs_core.fetch_allowlists(self.splunkd, "alice", self.settings, stack_arg="nope"))
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["status"], "FAIL")
         self.assertEqual(self.state.tokens, {})
 
     def test_ipv4_single_feature(self):

@@ -28,6 +28,7 @@
 | stats sum(n) as subnets values(status) as status values(message) as message by feature ip_version
 | sort feature ip_version</query>
         </search>
+        <option name="count">20</option>
         <option name="drilldown">none</option>
       </table>
     </panel>
