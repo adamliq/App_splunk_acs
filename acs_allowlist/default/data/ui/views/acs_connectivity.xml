@@ -1,0 +1,101 @@
+<form version="1.1" theme="light">
+  <label>ACS Connectivity Test</label>
+  <description>Tests whether you, as the logged-in user, can reach the Splunk Cloud Admin Config Service from this search head. Every call is made with a short-lived token that belongs to you and is deleted when the test finishes.</description>
+  <fieldset submitButton="true" autoRun="false">
+    <input type="text" token="stack">
+      <label>Stack (auto = config / detect)</label>
+      <default>auto</default>
+    </input>
+    <input type="dropdown" token="feature">
+      <label>Allow list to read</label>
+      <choice value="search-api">search-api (8089)</choice>
+      <choice value="search-ui">search-ui (443)</choice>
+      <choice value="hec">hec (443)</choice>
+      <choice value="s2s">s2s (9997)</choice>
+      <choice value="idm-ui">idm-ui</choice>
+      <choice value="idm-api">idm-api</choice>
+      <choice value="acs">acs</choice>
+      <default>search-api</default>
+    </input>
+    <input type="radio" token="try_session_key">
+      <label>Also try raw session key</label>
+      <choice value="false">No</choice>
+      <choice value="true">Yes (diagnostic)</choice>
+      <default>false</default>
+    </input>
+  </fieldset>
+  <row>
+    <panel>
+      <title>You</title>
+      <table>
+        <search>
+          <query>| rest splunk_server=local /services/authentication/current-context
+| eval acs_list_ip_allow_list=if(isnotnull(mvfind(capabilities,"^acs_list_ip_allow_list$")),"yes","NO"),
+       edit_ip_allow_list=if(isnotnull(mvfind(capabilities,"^edit_ip_allow_list$")),"yes","no"),
+       edit_tokens_own=if(isnotnull(mvfind(capabilities,"^edit_tokens_own$")),"yes","NO"),
+       roles=mvjoin(roles,", ")
+| table username roles acs_list_ip_allow_list edit_ip_allow_list edit_tokens_own</query>
+          <earliest>-1m</earliest>
+          <latest>now</latest>
+        </search>
+        <option name="drilldown">none</option>
+        <format type="color" field="acs_list_ip_allow_list">
+          <colorPalette type="map">{"yes":#53A051,"NO":#DC4E41}</colorPalette>
+        </format>
+        <format type="color" field="edit_tokens_own">
+          <colorPalette type="map">{"yes":#53A051,"NO":#DC4E41}</colorPalette>
+        </format>
+      </table>
+    </panel>
+  </row>
+  <row>
+    <panel>
+      <title>Connectivity test</title>
+      <table>
+        <search>
+          <query>| acstest stack="$stack$" feature="$feature$" try_session_key=$try_session_key$
+| table step_no step status detail hint duration_ms</query>
+          <earliest>-1m</earliest>
+          <latest>now</latest>
+        </search>
+        <option name="count">20</option>
+        <option name="drilldown">none</option>
+        <option name="wrap">true</option>
+        <format type="color" field="status">
+          <colorPalette type="map">{"PASS":#53A051,"FAIL":#DC4E41,"WARN":#F8BE34,"SKIP":#B6C3CF,"INFO":#006D9C}</colorPalette>
+        </format>
+      </table>
+    </panel>
+  </row>
+  <row>
+    <panel>
+      <title>Allow list: $feature$</title>
+      <table>
+        <search>
+          <query>| acsallowlist stack="$stack$" feature="$feature$" ip_version=both
+| table stack feature ip_version subnet status message</query>
+          <earliest>-1m</earliest>
+          <latest>now</latest>
+        </search>
+        <option name="count">50</option>
+        <option name="drilldown">none</option>
+        <format type="color" field="status">
+          <colorPalette type="map">{"PASS":#53A051,"FAIL":#DC4E41,"WARN":#F8BE34,"INFO":#006D9C}</colorPalette>
+        </format>
+      </table>
+    </panel>
+  </row>
+  <row>
+    <panel>
+      <html>
+        <h3>Reading the results</h3>
+        <ul>
+          <li><b>token_create FAIL</b>: token authentication is disabled (Settings &gt; Tokens) or your role lacks <code>edit_tokens_own</code>.</li>
+          <li><b>dns / tls FAIL</b>: this search head cannot make outbound HTTPS connections to admin.splunk.com.</li>
+          <li><b>acs_auth 401</b>: wrong stack name or invalid token. <b>403</b>: your role lacks the ACS capability, or the search head's egress IP is not on the <code>acs</code> allow list.</li>
+          <li><b>0 explicit subnets</b>: nothing has been added yet, so the feature's default (open, or closed for search-api) applies.</li>
+        </ul>
+      </html>
+    </panel>
+  </row>
+</form>

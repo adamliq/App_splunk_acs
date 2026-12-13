@@ -1,0 +1,50 @@
+<form version="1.1" theme="light">
+  <label>IP Allow Lists</label>
+  <description>Every ACS IP allow list for this stack, read with your own permissions.</description>
+  <fieldset submitButton="true" autoRun="true">
+    <input type="text" token="stack">
+      <label>Stack (auto = config / detect)</label>
+      <default>auto</default>
+    </input>
+    <input type="dropdown" token="ip_version">
+      <label>IP version</label>
+      <choice value="both">IPv4 + IPv6</choice>
+      <choice value="4">IPv4</choice>
+      <choice value="6">IPv6</choice>
+      <default>both</default>
+    </input>
+  </fieldset>
+  <search id="base">
+    <query>| acsallowlist stack="$stack$" feature=all ip_version=$ip_version$ | fields stack feature ip_version subnet status message</query>
+    <earliest>-1m</earliest>
+    <latest>now</latest>
+  </search>
+  <row>
+    <panel>
+      <title>Subnets per feature</title>
+      <table>
+        <search base="base">
+          <query>| eval n=if(status="PASS",1,0)
+| stats sum(n) as subnets values(status) as status values(message) as message by feature ip_version
+| sort feature ip_version</query>
+        </search>
+        <option name="drilldown">none</option>
+      </table>
+    </panel>
+  </row>
+  <row>
+    <panel>
+      <title>All subnets</title>
+      <table>
+        <search base="base">
+          <query>| table stack feature ip_version subnet status message</query>
+        </search>
+        <option name="count">100</option>
+        <option name="drilldown">none</option>
+        <format type="color" field="status">
+          <colorPalette type="map">{"PASS":#53A051,"FAIL":#DC4E41,"WARN":#F8BE34,"INFO":#006D9C}</colorPalette>
+        </format>
+      </table>
+    </panel>
+  </row>
+</form>

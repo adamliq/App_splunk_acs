@@ -1,0 +1,11 @@
+[]
+access = read : [ * ], write : [ admin, sc_admin ]
+export = none
+
+[commands]
+access = read : [ * ], write : [ admin, sc_admin ]
+export = none
+
+[acs_allowlist]
+access = read : [ * ], write : [ admin, sc_admin ]
+export = none

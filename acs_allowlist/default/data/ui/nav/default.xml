@@ -1,0 +1,5 @@
+<nav search_view="search" color="#1A1C20">
+  <view name="acs_connectivity" default="true" />
+  <view name="acs_allowlists" />
+  <view name="search" />
+</nav>
