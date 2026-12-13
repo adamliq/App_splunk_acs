@@ -1,0 +1,29 @@
+# Changelog
+
+## 1.0.2
+AppInspect (Splunk Cloud compliance) pass.
+* Removed the unused `splunklib.modularinput` package from the vendored SDK.
+* App logo text now fits the 160x40 logo area.
+* AppInspect 4.4.1 (`cloud`, `private_victoria`, `migration_victoria`,
+  `splunk_appinspect`, `packaging_standards`): 0 failures, 0 errors.
+
+## 1.0.1
+Fixes from extensive live testing on Splunk Enterprise 10.0.0.
+* **Token leak for usernames containing `@`** (e.g. `user@corp`, common with
+  SSO). The token DELETE path was URL-encoded twice (`%2540`), so splunkd
+  refused the delete with 403 and every run leaked a token. The splunkd
+  adapter now encodes the path exactly once.
+* **Input validation:** `stack` must be a DNS label and `feature` a lowercase
+  slug, checked before any token is created or ACS is called. This blocks
+  path injection such as `stack=..`, `a/b` or `x?y=1`, and
+  `feature=../status`.
+* **Configuration check:** a new `config` step validates `acs_base_url`
+  (scheme, host, port), `timeout` (1-120 s) and `token_ttl` (`+<n>[smhd]`).
+  Invalid values give a clear FAIL or WARN instead of crashing the search.
+* Unexpected URL errors from the ACS client are reported, not raised.
+* Added app icons and logo (Splunk Web requested a missing `appLogo.png`).
+* Packages are now built as `.spl`.
+
+## 1.0.0
+First version: `| acstest`, `| acsallowlist`, the ACS Connectivity Test and
+IP Allow Lists dashboards, per-user ephemeral tokens.

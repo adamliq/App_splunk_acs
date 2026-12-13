@@ -3,7 +3,7 @@ import base64
 import json
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 
 def make_jwt(jti):
@@ -67,6 +67,7 @@ class _Base(BaseHTTPRequestHandler):
     def _params(self):
         u = urlparse(self.path)
         params = {k: v[0] for k, v in parse_qs(u.query).items()}
+        u = u._replace(path=unquote(u.path))
         length = int(self.headers.get("Content-Length") or 0)
         if length:
             params.update({k: v[0] for k, v in parse_qs(self.rfile.read(length).decode()).items()})

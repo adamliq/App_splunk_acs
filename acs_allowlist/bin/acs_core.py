@@ -71,12 +71,68 @@ def load_settings(app_dir=None):
     return settings
 
 
+# Stack names are DNS labels; feature names are short lowercase slugs. Anything else is
+# rejected before it can be placed in an ACS URL (e.g. "..", "a/b", "x?y=1").
+_STACK_NAME_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
+_FEATURE_NAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,40}[a-z0-9])?$")
+_TTL_RE = re.compile(r"^\+\d{1,4}[smhd]$")
+
+
+def valid_stack(name):
+    return bool(name) and bool(_STACK_NAME_RE.match(name))
+
+
+def valid_feature(name):
+    return bool(name) and bool(_FEATURE_NAME_RE.match(name))
+
+
 def feature_list(settings, requested):
     requested = (requested or "").strip()
     if not requested or requested.lower() in ("all", "*"):
         names = [f.strip() for f in settings.get("features", "").split(",") if f.strip()]
         return names or list(FEATURES)
     return [f.strip() for f in requested.split(",") if f.strip()]
+
+
+def normalize_settings(settings):
+    """Validate settings. Returns (clean_settings, problems) where problems is a list of
+    (level, message); level FAIL means ACS cannot be called with this configuration."""
+    clean = dict(DEFAULT_SETTINGS)
+    clean.update({k: v for k, v in settings.items() if v is not None})
+    problems = []
+
+    base = (clean.get("acs_base_url") or "").strip().rstrip("/")
+    parsed = urlparse.urlparse(base)
+    try:
+        port_ok = parsed.port is None or 0 < parsed.port < 65536
+    except ValueError:
+        port_ok = False
+    if parsed.scheme not in ("https", "http") or not parsed.hostname or not port_ok:
+        problems.append((FAIL, "acs_base_url %r is not a valid http(s) URL" % base))
+    elif parsed.scheme == "http":
+        problems.append((WARN, "acs_base_url uses plain HTTP (test/mock only)"))
+    clean["acs_base_url"] = base
+
+    try:
+        timeout = float(clean.get("timeout"))
+        if not 1 <= timeout <= 120:
+            raise ValueError
+    except (TypeError, ValueError):
+        problems.append((WARN, "timeout %r invalid (1-120 seconds); using 15" % clean.get("timeout")))
+        timeout = 15.0
+    clean["timeout"] = timeout
+
+    ttl = (clean.get("token_ttl") or "").strip()
+    if not _TTL_RE.match(ttl):
+        problems.append((WARN, "token_ttl %r invalid (e.g. +5m); using +5m" % ttl))
+        ttl = "+5m"
+    clean["token_ttl"] = ttl
+
+    bad = [f for f in feature_list(clean, "all") if not valid_feature(f)]
+    if bad:
+        problems.append((WARN, "ignoring invalid feature names in config: %s" % ", ".join(bad)))
+        clean["features"] = ",".join(f for f in feature_list(clean, "all") if valid_feature(f))
+    return clean, problems
 
 
 # --------------------------------------------------------------------------- #
@@ -206,8 +262,12 @@ def stack_from_hostname(hostname):
 def resolve_stack(explicit, settings, splunkd):
     """Return (stack, source). stack is None if it could not be determined."""
     if explicit and explicit.strip().lower() not in ("auto", "*", ""):
+        if not valid_stack(explicit.strip()):
+            return None, "invalid stack name %r (letters, digits and hyphens only)" % explicit
         return explicit.strip(), "search argument"
     if settings.get("stack"):
+        if not valid_stack(settings["stack"]):
+            return None, "invalid stack name %r in acs_allowlist.conf" % settings["stack"]
         return settings["stack"], "acs_allowlist.conf"
     status, body = splunkd.request("GET", "/services/server/info", {"output_mode": "json"})
     if status == 200:
@@ -222,6 +282,10 @@ def resolve_stack(explicit, settings, splunkd):
 # --------------------------------------------------------------------------- #
 # Ephemeral token
 # --------------------------------------------------------------------------- #
+class _Skip(Exception):
+    """Internal: a step is skipped because a prerequisite failed."""
+
+
 class SplunkdError(Exception):
     def __init__(self, status, message):
         Exception.__init__(self, "HTTP %s: %s" % (status, message))
@@ -265,7 +329,9 @@ class EphemeralToken(object):
             return False, "token id unknown; it will expire after %s" % self.ttl
         status, body = self.splunkd.request(
             "DELETE",
-            "/services/authorization/tokens/" + urlparse.quote(self.username, safe=""),
+            # Raw username: the splunkd adapter encodes the path. Pre-quoting here
+            # double-encodes names such as "user@corp" and targets another user's tokens.
+            "/services/authorization/tokens/" + self.username,
             {"id": self.token_id, "output_mode": "json"},
         )
         if status in (200, 204):
@@ -324,7 +390,7 @@ class AcsClient(object):
             status, raw = resp.getcode(), resp.read()
         except urlerror.HTTPError as err:
             status, raw = err.code, err.read()
-        except (urlerror.URLError, socket.error, ssl.SSLError) as err:
+        except (urlerror.URLError, socket.error, ssl.SSLError, ValueError) as err:
             raise AcsUnreachable(str(getattr(err, "reason", err)))
         text = raw.decode("utf-8", "replace")
         data = _json(text)
@@ -396,11 +462,23 @@ def run_connectivity_test(
             }
         )
 
-    base_url = settings.get("acs_base_url", DEFAULT_SETTINGS["acs_base_url"])
-    timeout = float(settings.get("timeout", 15))
+    # 0. Configuration -------------------------------------------------------
+    started = time.time()
+    settings, problems = normalize_settings(settings)
+    config_ok = not any(level == FAIL for level, _ in problems)
+    if problems:
+        worst = FAIL if not config_ok else WARN
+        add("config", worst, "; ".join(msg for _, msg in problems), started,
+            "Fix [settings] in acs_allowlist.conf (local/ overrides default/).")
+    else:
+        add("config", PASS, "acs_base_url=%s timeout=%ss token_ttl=%s" % (
+            settings["acs_base_url"], int(settings["timeout"]), settings["token_ttl"]), started)
+    base_url = settings["acs_base_url"]
+    timeout = settings["timeout"]
     parsed = urlparse.urlparse(base_url)
     acs_host = parsed.hostname or "admin.splunk.com"
-    acs_port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    acs_port = (parsed.port if config_ok else None) or (443 if parsed.scheme == "https" else 80)
+    feature_ok = valid_feature(feature)
 
     # 1. Who am I -------------------------------------------------------------
     started = time.time()
@@ -427,13 +505,21 @@ def run_connectivity_test(
     else:
         add("stack", FAIL, source, started)
 
+    if not feature_ok:
+        add("feature", FAIL, "invalid feature name %r" % feature, time.time(),
+            "Use one of: " + ", ".join(FEATURES))
+
     # 3. DNS ------------------------------------------------------------------
     started = time.time()
     dns_ok = False
     try:
+        if not config_ok:
+            raise _Skip("invalid configuration")
         addrs = sorted({a[4][0] for a in socket.getaddrinfo(acs_host, acs_port, 0, socket.SOCK_STREAM)})
         dns_ok = True
         add("dns", PASS, "%s -> %s" % (acs_host, ", ".join(addrs[:6])), started)
+    except _Skip as why:
+        add("dns", SKIP, str(why), started)
     except socket.gaierror as err:
         add("dns", FAIL, "%s: %s" % (acs_host, err), started,
             "The search head cannot resolve the ACS host.")
@@ -441,7 +527,7 @@ def run_connectivity_test(
     # 4. TCP + TLS ------------------------------------------------------------
     started = time.time()
     if not dns_ok:
-        add("tls", SKIP, "DNS failed", started)
+        add("tls", SKIP, "DNS failed" if config_ok else "invalid configuration", started)
     else:
         proxy = https_proxy_for(acs_host) if parsed.scheme == "https" else None
         via = " via proxy %s" % proxy if proxy else ""
@@ -468,13 +554,17 @@ def run_connectivity_test(
 
     # 5. Ephemeral token ------------------------------------------------------
     started = time.time()
-    token = EphemeralToken(splunkd, username, settings.get("token_ttl", "+5m"))
+    token = EphemeralToken(splunkd, username, settings["token_ttl"])
     token_ok = False
     try:
+        if not (stack and config_ok):
+            raise _Skip("stack or configuration invalid")
         token.create()
         token_ok = True
         add("token_create", PASS, "created JWT for %s, id=%s, expires %s" % (
             username, short_id(token.token_id), token.ttl), started)
+    except _Skip as why:
+        add("token_create", SKIP, str(why), started)
     except SplunkdError as err:
         hint = "Is token authentication enabled (Settings > Tokens)? Does your role have edit_tokens_own?"
         add("token_create", FAIL, str(err), started, hint)
@@ -505,8 +595,8 @@ def run_connectivity_test(
             if version == 6 and feature in IPV4_ONLY_FEATURES:
                 add(step, SKIP, "feature %s is IPv4 only" % feature, started)
                 continue
-            if not reachable:
-                add(step, SKIP, "prerequisite failed", started)
+            if not reachable or not feature_ok:
+                add(step, SKIP, "prerequisite failed" if feature_ok else "invalid feature", started)
                 continue
             try:
                 status, body = acs.allowlist(feature, version)
@@ -553,14 +643,26 @@ def run_connectivity_test(
 # --------------------------------------------------------------------------- #
 def fetch_allowlists(splunkd, username, settings, stack_arg=None, features="all", ip_version="both"):
     """Yield one row per subnet (or one row per empty/failed list)."""
+    settings, problems = normalize_settings(settings)
+    fatal = [msg for level, msg in problems if level == FAIL]
+    if fatal:
+        yield {"feature": "", "ip_version": "", "subnet": "", "status": FAIL,
+               "message": "configuration error: " + "; ".join(fatal)}
+        return
     stack, source = resolve_stack(stack_arg, settings, splunkd)
     if not stack:
         yield {"feature": "", "ip_version": "", "subnet": "", "status": FAIL, "message": source}
         return
+    names = feature_list(settings, features)
+    invalid = [f for f in names if not valid_feature(f)]
+    if invalid:
+        yield {"stack": stack, "feature": ",".join(invalid), "ip_version": "", "subnet": "",
+               "status": FAIL, "message": "invalid feature name(s); use: " + ", ".join(FEATURES)}
+        return
     versions = {"4": [4], "6": [6]}.get(str(ip_version), [4, 6])
-    with EphemeralToken(splunkd, username, settings.get("token_ttl", "+5m")) as token:
-        acs = AcsClient(settings["acs_base_url"], stack, token.token, settings.get("timeout", 15))
-        for feature in feature_list(settings, features):
+    with EphemeralToken(splunkd, username, settings["token_ttl"]) as token:
+        acs = AcsClient(settings["acs_base_url"], stack, token.token, settings["timeout"])
+        for feature in names:
             for version in versions:
                 if version == 6 and feature in IPV4_ONLY_FEATURES:
                     continue

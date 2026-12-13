@@ -89,9 +89,9 @@ Confirmed by the live run:
 ## Install (Victoria, private app)
 
 ```bash
-scripts/package.sh                                   # -> dist/acs_allowlist-1.0.0.tgz
+scripts/package.sh                                   # -> dist/acs_allowlist-<version>.spl
 acs login                                            # or set STACK_TOKEN etc.
-acs apps install private --acs-legal-ack Y --app-package dist/acs_allowlist-1.0.0.tgz
+acs apps install private --acs-legal-ack Y --app-package release/acs_allowlist-1.0.2.spl
 ```
 
 You can also upload it through Apps → Manage Apps → Upload App, which runs
@@ -112,25 +112,46 @@ Settings are read from `default/` then `local/` on disk, so users don't need
 REST permissions on the conf file. Search-head-cluster replication is enabled
 in `server.conf`.
 
-## Development
+## Development and testing
 
 ```bash
-python3 -m unittest discover -s tests -v   # 21 tests: core logic and the real commands over the chunked protocol
-scripts/package.sh                         # build tarball
-splunk-appinspect inspect dist/acs_allowlist-1.0.0.tgz --mode precert \
-    --included-tags cloud --included-tags private_victoria
+python3 -m unittest discover -s tests -v   # 28 unit/protocol tests (fake splunkd + fake ACS)
+scripts/package.sh                         # -> dist/acs_allowlist-<version>.spl
+splunk-appinspect inspect dist/acs_allowlist-1.0.2.spl --mode precert \
+    --included-tags cloud --included-tags private_victoria \
+    --included-tags migration_victoria --included-tags splunk_appinspect \
+    --included-tags packaging_standards
 ```
 
-The tests run fake splunkd and ACS HTTP servers. The protocol tests run
-`acstest.py` and `acsallowlist.py` exactly as Splunk does (chunked v2 protocol,
-splunklib authenticating with the session key), so the whole user-context flow
-is covered.
+There are three test layers:
 
-Vendored libraries live in `acs_allowlist/bin/lib`: `splunklib` 3.0.2 (without
-its optional `ai` package) and `certifi` (CA bundle for verifying ACS TLS).
+| Layer | What it covers |
+|---|---|
+| `tests/test_acs.py` (28 tests) | Core logic, input validation, configuration handling, proxy tunnel. Also runs the real `acstest.py` / `acsallowlist.py` over Splunk's chunked protocol against fake splunkd and ACS servers. |
+| `tests/live/run_live_tests.py` (52 checks) | Against a real Splunk Enterprise with the `.spl` installed. Covers every feature and IP version; per-user context (a permitted user, a user without the ACS capability, a user without `edit_tokens_own`, a username containing `@`); token auth disabled; stack resolution; malicious stack/feature input; bad config values; ACS unreachable; real `admin.splunk.com`; 24 concurrent runs; zero leftover tokens; no Python errors in `_internal`. See `tests/live/README.md`. |
+| `tests/live/ui_check.js` | Both dashboards in a real browser: they load, run and render results, with no console errors from the app. |
 
-AppInspect (cloud and private_victoria tags) reports 0 failures. Its 3
-warnings are informational and come from the vendored SDK.
+Vendored libraries in `acs_allowlist/bin/lib`: `splunklib` 3.0.2 (without its
+optional `ai` and unused `modularinput` packages) and `certifi` (CA bundle for
+verifying ACS TLS).
+
+### AppInspect (Splunk Cloud compliance)
+
+Version 1.0.2, AppInspect 4.4.1 in `precert` mode with the `cloud`,
+`private_victoria`, `migration_victoria`, `splunk_appinspect` and
+`packaging_standards` tags: **0 failures, 0 errors, 99 passed, 3 warnings**.
+The warnings come from Splunk's own SDK and are informational:
+
+* `check_python_sdk_version`: "Splunk SDK for Python detected (version 3.0.2).
+  No action required."
+* `check_for_possible_threading`: `subprocess.Popen` in
+  `splunklib/searchcommands/external_search_command.py`. The SDK always
+  imports it, and this app never calls it.
+* `check_for_python_script_existence`: a generic notice shown for any app
+  that contains Python.
+
+Splunk Cloud vets private apps with this same AppInspect engine when they're
+uploaded or installed through ACS.
 
 ## Caveats
 

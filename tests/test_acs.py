@@ -29,7 +29,9 @@ class UrllibSplunkd(object):
     def request(self, method, path, params):
         from urllib.parse import urlencode
 
-        url = self.base + path
+        from urllib.parse import quote
+
+        url = self.base + quote(path, safe="/")  # encode once, like splunklib
         data = None
         if method == "POST":
             data = urlencode(params).encode()
@@ -212,6 +214,69 @@ class TestConnectivity(Base):
         self.assertEqual(steps["session_key_direct"]["status"], "INFO")
         steps = self.by_step(self.run_test(session_key="SESSIONKEY123"))
         self.assertNotIn("session_key_direct", steps)
+
+
+class TestValidationAndConfig(Base):
+    def run_test(self, **kw):
+        return acs_core.run_connectivity_test(self.splunkd, "alice", self.settings, **kw)
+
+    def test_username_with_at_sign_token_deleted(self):
+        self.state.username = "svc.acs@corp"
+        steps = self.by_step(acs_core.run_connectivity_test(self.splunkd, "svc.acs@corp", self.settings))
+        self.assertEqual(steps["token_delete"]["status"], "PASS", steps["token_delete"])
+        self.assertEqual(self.state.tokens, {})
+        deletes = [c[2] for c in self.state.calls if c[1] == "DELETE"]
+        self.assertEqual(deletes, ["/services/authorization/tokens/svc.acs@corp"])
+
+    def test_invalid_stack_names_rejected_before_any_call(self):
+        for bad in ("..", "../x", "a/b", "my stack", "x?y=1", "-lead", "a" * 64):
+            self.state.calls[:] = []
+            steps = self.by_step(self.run_test(stack_arg=bad))
+            self.assertEqual(steps["stack"]["status"], "FAIL", bad)
+            self.assertEqual(steps["token_create"]["status"], "SKIP", bad)
+            self.assertFalse([c for c in self.state.calls if c[0] == "acs"], bad)
+            self.assertFalse([c for c in self.state.calls if c[1] == "POST"], bad)
+
+    def test_invalid_stack_in_conf(self):
+        self.settings["stack"] = "../evil"
+        steps = self.by_step(self.run_test())
+        self.assertIn("acs_allowlist.conf", steps["stack"]["detail"])
+        self.assertEqual(steps["stack"]["status"], "FAIL")
+
+    def test_invalid_feature(self):
+        steps = self.by_step(self.run_test(stack_arg="mystack", feature="../status"))
+        self.assertEqual(steps["feature"]["status"], "FAIL")
+        self.assertEqual(steps["allowlist_v4:../status"]["status"], "SKIP")
+        rows = list(acs_core.fetch_allowlists(self.splunkd, "alice", self.settings,
+                                              stack_arg="mystack", features="hec,../status"))
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["status"], "FAIL")
+        self.assertEqual(self.state.tokens, {})
+
+    def test_bad_timeout_and_ttl_fall_back(self):
+        self.settings.update(timeout="abc", token_ttl="5 minutes")
+        steps = self.by_step(self.run_test(stack_arg="mystack"))
+        self.assertEqual(steps["config"]["status"], "WARN")
+        self.assertIn("timeout", steps["config"]["detail"])
+        self.assertIn("token_ttl", steps["config"]["detail"])
+        self.assertEqual(steps["summary"]["status"], "PASS")
+
+    def test_bad_base_url_is_config_fail_not_crash(self):
+        for url in ("not a url", "ftp://x", "https://", "https://host:notaport"):
+            self.settings["acs_base_url"] = url
+            rows = self.run_test(stack_arg="mystack")
+            steps = self.by_step(rows)
+            self.assertEqual(steps["summary"]["status"], "FAIL", url)
+            self.assertNotIn("token_delete", steps, url)
+            self.assertEqual(self.state.tokens, {})
+            rows = list(acs_core.fetch_allowlists(self.splunkd, "alice", self.settings, stack_arg="mystack"))
+            self.assertEqual(rows[0]["status"], "FAIL", url)
+
+    def test_validators(self):
+        self.assertTrue(acs_core.valid_stack("my-stack1"))
+        self.assertFalse(acs_core.valid_stack("my-stack-"))
+        self.assertTrue(acs_core.valid_feature("search-api"))
+        self.assertFalse(acs_core.valid_feature("Search_API"))
 
 
 class TestAllowlists(Base):
