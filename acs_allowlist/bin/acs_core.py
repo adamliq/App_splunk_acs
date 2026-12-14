@@ -72,13 +72,18 @@ def load_settings(app_dir=None):
 
 # Stack names are DNS labels; feature names are short lowercase slugs. Anything else is
 # rejected before it can be placed in an ACS URL (e.g. "..", "a/b", "x?y=1").
-_STACK_NAME_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
+# One DNS label; a stack name is one or more labels joined by dots
+# (for example sh-i-0fac111xxx742d92c.tenant1). Empty labels ("..") never match,
+# so a stack name cannot climb out of the ACS URL path.
+_STACK_LABEL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
 _FEATURE_NAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,40}[a-z0-9])?$")
 _TTL_RE = re.compile(r"^\+\d{1,4}[smhd]$")
 
 
 def valid_stack(name):
-    return bool(name) and bool(_STACK_NAME_RE.match(name))
+    if not name or len(name) > 253:
+        return False
+    return all(_STACK_LABEL_RE.match(label) for label in name.split("."))
 
 
 def valid_feature(name):
@@ -238,33 +243,46 @@ def current_context(splunkd):
     return {"username": content.get("username"), "roles": roles, "capabilities": caps}
 
 
-_STACK_RE = re.compile(r"(?:^|\.)([a-z0-9][a-z0-9-]*)\.(?:splunkcloud|splunkcloudgc)\.com\.?$")
+_CLOUD_SUFFIXES = (".splunkcloud.com", ".splunkcloudgc.com")
+SERVER_INFO_PATH = "/services/server/info/server-info"
 
 
 def stack_from_hostname(hostname):
+    """server/info host -> stack: drop the .splunkcloud.com suffix and keep the rest.
+
+    sh-i-0fac111xxx742d92c.tenant1.splunkcloud.com -> sh-i-0fac111xxx742d92c.tenant1
+    Returns None for hosts outside Splunk Cloud or with an invalid remainder.
+    """
     if not hostname:
         return None
-    match = _STACK_RE.search(hostname.strip().lower())
-    return match.group(1) if match else None
+    host = hostname.strip().rstrip(".").lower()
+    for suffix in _CLOUD_SUFFIXES:
+        if host.endswith(suffix):
+            stack = host[: -len(suffix)]
+            return stack if valid_stack(stack) else None
+    return None
 
 
 def resolve_stack(explicit, settings, splunkd):
     """Return (stack, source). stack is None if it could not be determined."""
     if explicit and explicit.strip().lower() not in ("auto", "*", ""):
         if not valid_stack(explicit.strip()):
-            return None, "invalid stack name %r (letters, digits and hyphens only)" % explicit
+            return None, ("invalid stack name %r (letters, digits, hyphens and dots; "
+                          "no empty parts)" % explicit)
         return explicit.strip(), "search argument"
     if settings.get("stack"):
         if not valid_stack(settings["stack"]):
             return None, "invalid stack name %r in acs_allowlist.conf" % settings["stack"]
         return settings["stack"], "acs_allowlist.conf"
-    status, body = splunkd.request("GET", "/services/server/info", {"output_mode": "json"})
+    status, body = splunkd.request("GET", SERVER_INFO_PATH, {"output_mode": "json"})
     if status == 200:
-        content = _first_entry_content(body)
-        for key in ("host_fqdn", "host", "serverName"):
-            stack = stack_from_hostname(content.get(key))
-            if stack:
-                return stack, "auto-detected from server/info %s=%s" % (key, content.get(key))
+        host = _first_entry_content(body).get("host")
+        stack = stack_from_hostname(host)
+        if stack:
+            return stack, "auto-detected from server/info host=%s" % host
+        if host:
+            return None, ("could not auto-detect: server/info host=%s is not a *.splunkcloud.com "
+                          "host; set stack=<name> or [settings] stack in acs_allowlist.conf" % host)
     return None, "could not auto-detect; set stack=<name> or [settings] stack in acs_allowlist.conf"
 
 

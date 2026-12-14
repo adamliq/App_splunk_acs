@@ -63,9 +63,12 @@ class Base(unittest.TestCase):
 class TestHelpers(unittest.TestCase):
     def test_stack_from_hostname(self):
         f = acs_core.stack_from_hostname
-        self.assertEqual(f("sh-i-0abc.mystack.splunkcloud.com"), "mystack")
+        self.assertEqual(f("sh-i-0fac111xxx742d92c.tenant1.splunkcloud.com"), "sh-i-0fac111xxx742d92c.tenant1")
+        self.assertEqual(f("SH-I-0ABC.Tenant1.SplunkCloud.com."), "sh-i-0abc.tenant1")
         self.assertEqual(f("mystack.splunkcloud.com"), "mystack")
-        self.assertEqual(f("sh1.gov-stack.splunkcloudgc.com"), "gov-stack")
+        self.assertEqual(f("sh1.gov-stack.splunkcloudgc.com"), "sh1.gov-stack")
+        self.assertIsNone(f("splunkcloud.com"))
+        self.assertIsNone(f("a..b.splunkcloud.com"))
         self.assertIsNone(f("splunk.internal.example.com"))
         self.assertIsNone(f(None))
 
@@ -156,7 +159,8 @@ class TestConnectivity(Base):
         steps = self.by_step(rows)
         self.assertEqual(steps["user_context"]["status"], "PASS")
         self.assertEqual(steps["stack"]["status"], "INFO")  # auto-detected
-        self.assertIn("mystack", steps["stack"]["detail"])
+        self.assertIn("stack=sh-i-0abc123.tenant1 (auto-detected from server/info host="
+                      "sh-i-0abc123.tenant1.splunkcloud.com)", steps["stack"]["detail"])
         self.assertEqual(steps["token_create"]["status"], "PASS")
         self.assertEqual(steps["acs_auth"]["status"], "PASS")
         self.assertIn("2 subnet(s)", steps["allowlist_v4:search-api"]["detail"])
@@ -172,6 +176,15 @@ class TestConnectivity(Base):
         api = [c for c in acs_calls if c[2] != "/"]
         self.assertEqual([c[3] for c in probe], [""])  # reachability probe sends no credentials
         self.assertTrue(api and all(c[3].startswith("Bearer ey") for c in api))
+
+    def test_explicit_dotted_stack(self):
+        steps = self.by_step(self.run_test(stack_arg="sh-i-0abc123.tenant1"))
+        self.assertEqual(steps["stack"]["status"], "PASS")
+        self.assertIn("stack=sh-i-0abc123.tenant1 (search argument)", steps["stack"]["detail"])
+        self.assertEqual(steps["summary"]["status"], "PASS")
+        acs_paths = [c[2] for c in self.state.calls if c[0] == "acs" and c[2] != "/"]
+        self.assertTrue(acs_paths and all(p.startswith("/sh-i-0abc123.tenant1/adminconfig/v2/")
+                                          for p in acs_paths), acs_paths)
 
     def test_explicit_stack_wrong(self):
         rows = self.run_test(stack_arg="otherstack")
@@ -200,9 +213,10 @@ class TestConnectivity(Base):
         self.assertIn("Forbidden", steps["allowlist_v4:search-api"]["hint"])
 
     def test_no_stack(self):
-        self.state.host_fqdn = "onprem.example.com"
+        self.state.host = "onprem.example.com"
         steps = self.by_step(self.run_test())
         self.assertEqual(steps["stack"]["status"], "FAIL")
+        self.assertIn("host=onprem.example.com", steps["stack"]["detail"])
         self.assertEqual(steps["acs_auth"]["status"], "SKIP")
         self.assertEqual(self.state.tokens, {})
 
@@ -236,7 +250,8 @@ class TestValidationAndConfig(Base):
         self.assertEqual(deletes, ["/services/authorization/tokens/svc.acs@corp"])
 
     def test_invalid_stack_names_rejected_before_any_call(self):
-        for bad in ("..", "../x", "a/b", "my stack", "x?y=1", "-lead", "a" * 64):
+        for bad in ("..", "../x", "a/b", "my stack", "x?y=1", "-lead", "a" * 64,
+                    ".lead", "trail.", "a..b", "a.-b", "a.%2e"):
             self.state.calls[:] = []
             steps = self.by_step(self.run_test(stack_arg=bad))
             self.assertEqual(steps["stack"]["status"], "FAIL", bad)
@@ -284,6 +299,8 @@ class TestValidationAndConfig(Base):
     def test_validators(self):
         self.assertTrue(acs_core.valid_stack("my-stack1"))
         self.assertFalse(acs_core.valid_stack("my-stack-"))
+        self.assertTrue(acs_core.valid_stack("sh-i-0fac111xxx742d92c.tenant1"))
+        self.assertFalse(acs_core.valid_stack("a." * 127 + "a"))  # > 253 chars
         self.assertTrue(acs_core.valid_feature("search-api"))
         self.assertFalse(acs_core.valid_feature("Search_API"))
 

@@ -229,6 +229,11 @@ def stack_resolution():
     s = steps(rows)
     check("wrong stack -> acs_auth 401 FAIL", s["acs_auth"]["status"] == "FAIL" and "401" in s["acs_auth"]["hint"],
           s["acs_auth"])
+    rows, _ = search("alice", "| acstest stack=sh-i-0abc123.tenant1")
+    s = steps(rows)
+    check("dotted manual stack accepted and sent to ACS as-is",
+          s["stack"]["status"] == "PASS" and "sh-i-0abc123.tenant1" in s["stack"]["detail"]
+          and "sh-i-0abc123.tenant1" in s["acs_auth"]["detail"] + s["acs_auth"]["hint"], (s["stack"], s["acs_auth"]))
     rows, _ = search("alice", "| acsallowlist stack=otherstack")
     check("wrong stack -> acsallowlist single FAIL row", len(rows) == 1 and rows[0]["status"] == "FAIL", rows)
 

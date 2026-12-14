@@ -21,7 +21,7 @@ class State(object):
         self.session_key = "SESSIONKEY123"
         self.username = "alice"
         self.capabilities = ["acs_list_ip_allow_list", "edit_tokens_own", "search"]
-        self.host_fqdn = "sh-i-0abc123.mystack.splunkcloud.com"
+        self.host = "sh-i-0abc123.tenant1.splunkcloud.com"
         self.token_create_status = 201
         self.tokens = {}  # id -> jwt
         self.deleted = []
@@ -32,7 +32,7 @@ class State(object):
             ("hec", 6): ["2001:db8::/32"],
         }
         self.acs_forbidden_features = set()
-        self.acs_stack = "mystack"
+        self.acs_stacks = {"mystack", "sh-i-0abc123.tenant1"}
 
 
 class _Server(object):
@@ -87,8 +87,10 @@ class SplunkdHandler(_Base):
         if method == "GET" and path == "/services/authentication/current-context":
             return self._send(200, {"entry": [{"content": {
                 "username": s.username, "roles": ["user", "acs_reader"], "capabilities": s.capabilities}}]})
-        if method == "GET" and path == "/services/server/info":
-            return self._send(200, {"entry": [{"content": {"host_fqdn": s.host_fqdn, "serverName": "sh-i-0abc123"}}]})
+        if method == "GET" and path == "/services/server/info/server-info":
+            # Like Splunk Cloud: host is the FQDN, serverName/host_fqdn differ.
+            return self._send(200, {"entry": [{"content": {
+                "host": s.host, "host_fqdn": "ip-10-0-0-1.ec2.internal", "serverName": "sh-i-0abc123"}}]})
         if method == "POST" and path == "/services/authorization/tokens":
             if s.token_create_status != 201:
                 return self._send(s.token_create_status, {"messages": [{"type": "ERROR", "text": "Token authentication is disabled"}]})
@@ -125,7 +127,7 @@ class AcsHandler(_Base):
         # /<stack>/adminconfig/v2/...
         if len(parts) < 4 or parts[1:3] != ["adminconfig", "v2"]:
             return self._send(404, {"code": "404-not-found", "message": "not found"})
-        if parts[0] != s.acs_stack:
+        if parts[0] not in s.acs_stacks:
             return self._send(401, {"code": "401-unauthorized", "message": "token not valid for stack"})
         token = auth[len("Bearer "):] if auth.startswith("Bearer ") else ""
         if token not in s.tokens.values():

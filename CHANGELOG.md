@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.0.4
+Stack detection.
+* `stack=auto` now reads `host` from `/services/server/info/server-info` and
+  drops the trailing `.splunkcloud.com`, keeping the rest:
+  `sh-i-0fac111xxx742d92c.tenant1.splunkcloud.com` becomes
+  `sh-i-0fac111xxx742d92c.tenant1`. (Before, only the label just before the
+  domain was kept, and `host_fqdn` was checked first.)
+* Manual stack values (search argument and `acs_allowlist.conf`) may contain
+  dots. Every dot-separated part must still be a valid DNS label, so path
+  tricks like `..`, `a..b` or `/` are rejected before any call.
+* A host outside `*.splunkcloud.com` gives a FAIL that shows the host value.
+
 ## 1.0.3
 Antivirus heuristic hardening (Microsoft Defender-style static heuristics).
 * The TLS check no longer hand-builds a proxy `CONNECT` tunnel with raw socket

@@ -4,8 +4,10 @@ acs_base_url = <string>
 * Default: https://admin.splunk.com
 
 stack = <string>
-* Splunk Cloud stack name as used in ACS URLs (https://<stack>.splunkcloud.com).
-* When empty the app tries to derive it from the search head hostname.
+* Stack name as used in ACS URLs (https://admin.splunk.com/<stack>/adminconfig/v2/...).
+* Letters, digits, hyphens and dots, for example sh-i-0fac111xxx742d92c.tenant1.
+* When empty the app reads "host" from /services/server/info/server-info and
+  removes the trailing .splunkcloud.com (or .splunkcloudgc.com).
 * Default: empty
 
 token_ttl = <string>
